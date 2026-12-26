@@ -337,7 +337,7 @@ export function generateSnowmanVoxels(): VoxelCell[] {
       for (let z = SNOWMAN_CZ - 6; z <= SNOWMAN_CZ + 6; z++) {
         const dx = Math.abs(x - SNOWMAN_CX);
         const dz = Math.abs(z - SNOWMAN_CZ);
-        const onRay = (dx <= 1 && dz >= 3 && dz <= 6) || (dz <= 1 && dx >= 4 && dx <= 6);
+        const onRay = (dx <= 1 && dz >= 3 && dz <= 6) || (dz <= 1 && dx >= 3 && dx <= 6);
         if (!onRay) continue;
         const k = keyOf(x, y, z);
         if (solidSnowman.has(k) && !snowShell.has(k) && !cells.has(k)) {
@@ -347,10 +347,12 @@ export function generateSnowmanVoxels(): VoxelCell[] {
     }
   }
 
-  // 2.5 打通 y = 15 中心 3×3 蓝海立柱衔接层（外围仍由大圈实心橘底盘严密包裹，剖视不断层、脱衣坐雪地 0 漏色）
-  for (let x = SNOWMAN_CX - 1; x <= SNOWMAN_CX + 1; x++) {
-    for (let z = SNOWMAN_CZ - 1; z <= SNOWMAN_CZ + 1; z++) {
-      setCell(x, CARROT_BOTTOM_Y, z, 'core_blue', 3);
+  // 2.5 打通 y = 15..16 两层中心 3×3 蓝海立柱衔接层（外围仍由大圈实心橘底盘严密包裹，剖视上下贯通 0 断层、脱衣坐雪地 0 漏色）
+  for (let y = CARROT_BOTTOM_Y; y <= CARROT_BOTTOM_Y + 1; y++) {
+    for (let x = SNOWMAN_CX - 1; x <= SNOWMAN_CX + 1; x++) {
+      for (let z = SNOWMAN_CZ - 1; z <= SNOWMAN_CZ + 1; z++) {
+        setCell(x, y, z, 'core_blue', 3);
+      }
     }
   }
 

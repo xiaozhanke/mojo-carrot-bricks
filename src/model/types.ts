@@ -49,7 +49,11 @@ export interface BuildStepMeta {
   id: BuildStepId;
   title: string;
   subtitle: string;
+  /** 里程碑短注脚（克制呈现冬日初雪与五月天/卜卜彩蛋情绪） */
+  storyNote?: string;
   explodeDir: [number, number, number];
+  /** 若配置偏移，则该步作为独立悬浮子装配体拼装，完工后自动滑入扣紧 */
+  subAssemblyOffset?: [number, number, number];
   brickCount: number;
   voxelCount: number;
 }

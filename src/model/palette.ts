@@ -132,19 +132,83 @@ export interface StepDefinition {
   id: BuildStepId;
   title: string;
   subtitle: string;
+  storyNote?: string;
   explodeDir: [number, number, number];
+  subAssemblyOffset?: [number, number, number];
 }
 
 /** 10 步纯净语义组装顺序（先亲手拼出 100% 完整原版卜卜，再层层穿上纯白雪人外套） */
 export const STEP_DEFINITIONS: StepDefinition[] = [
-  { id: 1, title: '纯白初雪底座', subtitle: '圆润对称的纯白积雪展台与微霜边沿', explodeDir: [0, -2.2, 0] },
-  { id: 2, title: '五月天蓝海内构', subtitle: '荧光蓝中心立柱、托座与内藏金色星心彩蛋', explodeDir: [0, 0, -0.5] },
-  { id: 3, title: '完整原版卜卜机身', subtitle: '圆滚滚胖团子形亮橘色胡萝卜全身外壳', explodeDir: [0, 0.2, 0.2] },
-  { id: 4, title: '卜卜蓝瞳与猫猫嘴', subtitle: '白框五月天蓝大眼与经典黑色波浪猫猫嘴', explodeDir: [0, 0.2, 3.6] },
-  { id: 5, title: '三片饱满鲜绿萝卜缨', subtitle: '带细叶柄收腰的三片舒展嫩绿胡萝卜叶', explodeDir: [0, 3.6, 0.2] },
-  { id: 6, title: '滚圆下雪球外套', subtitle: '为卜卜穿上软糯纯白下雪球外壳', explodeDir: [0, -0.8, -1.6] },
-  { id: 7, title: '胸前橘色双纽扣', subtitle: '带明黄十字针脚的两颗亮橘小圆扣', explodeDir: [0, -0.2, 4.2] },
-  { id: 8, title: '左右分叉树枝手', subtitle: '对称上扬的栗木色 Y 型分叉小手', explodeDir: [0, 0.3, 0.2] },
-  { id: 9, title: '纯白雪帽头罩', subtitle: '严丝合缝包裹圆头并留出橘脸窗口的蓬松雪帽', explodeDir: [0, 1.8, -1.4] },
-  { id: 10, title: '歪戴橘色毛线帽', subtitle: '右后斜戴的罗纹灯芯绒质感小橘帽（可摘）', explodeDir: [2.4, 3.2, -1.2] },
+  {
+    id: 1,
+    title: '纯白初雪底座',
+    subtitle: '圆润对称的纯白积雪展台与微霜边沿',
+    storyNote: '在 2027 的第一场雪里，搭起一方安静的白',
+    explodeDir: [0, -2.2, 0],
+  },
+  {
+    id: 2,
+    title: '五月天蓝海星心',
+    subtitle: '阶梯星海应援舞台与胸腹立体金色星心',
+    storyNote: '藏进雪人心底的，是永不熄灭的蓝海与星光',
+    explodeDir: [0, 0, -0.5],
+  },
+  {
+    id: 3,
+    title: '完整卜卜机身',
+    subtitle: '圆滚滚胖团子形亮橘色胡萝卜全身外壳',
+    storyNote: '原来雪人心里，藏着一整颗圆滚滚的胖卜卜',
+    explodeDir: [0, 0.2, 0.2],
+  },
+  {
+    id: 4,
+    title: '卜卜蓝瞳与猫猫嘴',
+    subtitle: '白框五月天蓝大眼与经典黑色波浪猫猫嘴',
+    storyNote: '眼睛里盛着一片宝蓝，嘴角弯成最乖的弧度',
+    explodeDir: [0, 0.2, 3.6],
+  },
+  {
+    id: 5,
+    title: '三片饱满鲜绿萝卜缨',
+    subtitle: '细叶柄收腰的三片立体舒展嫩绿胡萝卜叶',
+    storyNote: '第一幕达成！完整卜卜登场，接下来为它披上初雪外套',
+    explodeDir: [0, 3.6, 0.2],
+  },
+  {
+    id: 6,
+    title: '滚圆下雪球外套',
+    subtitle: '为胖卜卜穿上半身软糯纯白下雪球外壳',
+    storyNote: '把软绵绵的初雪团在身上，暖呼呼过冬天',
+    explodeDir: [0, -0.8, -1.6],
+  },
+  {
+    id: 7,
+    title: '胸前橘色双纽扣',
+    subtitle: '带明黄十字针脚的两颗亮橘小圆扣',
+    storyNote: '扣上两颗暖橘小扣，把冬日冷风挡在门外',
+    explodeDir: [0, -0.2, 4.2],
+  },
+  {
+    id: 8,
+    title: '左右分叉树枝手',
+    subtitle: '对称上扬的栗木色纤细 Y 型分叉小手',
+    storyNote: '举起两只小树枝，向 2027 挥手打招呼',
+    explodeDir: [0, 0.3, 0.2],
+    subAssemblyOffset: [0, 3.8, 3.6],
+  },
+  {
+    id: 9,
+    title: '纯白雪帽头罩',
+    subtitle: '严丝合缝包裹圆头并留出橘脸窗口的蓬松雪帽',
+    storyNote: '戴上蓬松白雪帽兜，只露出一张元气橘子脸',
+    explodeDir: [0, 1.8, -1.4],
+  },
+  {
+    id: 10,
+    title: '歪戴橘色毛线帽',
+    subtitle: '右后斜戴的罗纹灯芯绒质感小橘帽（可摘）',
+    storyNote: '歪戴上小橘帽——2027，也要和五月天与卜卜好好过冬天',
+    explodeDir: [2.4, 3.2, -1.2],
+    subAssemblyOffset: [3.6, 4.8, -3.2],
+  },
 ];

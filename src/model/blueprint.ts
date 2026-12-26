@@ -152,7 +152,7 @@ export function getSnowmanBlueprint(): ModelBlueprint {
   const centerZ = MODEL_CENTER_Z * STUD_SIZE;
 
   cachedBlueprint = {
-    name: '卜卜雪人 · 初雪积木工坊',
+    name: '卜卜雪人 · 积木工坊',
     studSize: STUD_SIZE,
     brickHeight: BRICK_HEIGHT,
     center: [centerX, centerY, centerZ],
