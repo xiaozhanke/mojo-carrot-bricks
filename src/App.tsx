@@ -1,176 +1,2040 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { PreviewStage, type CameraPreset } from './engine/PreviewStage.ts';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { brickAudio } from './audio/brickAudio.ts';
+import { GIFT_CARD_CONFIG } from './config/giftCard.ts';
+import { BrickStage, type CameraPreset, type PhysicsMode } from './engine/BrickStage.ts';
+import { createBuildPlan, type BuildSubStep, type TrayPartGroup } from './game/buildPlan.ts';
+import { downloadDataUrlPng, renderCommemorativeCardPng } from './game/commemorativeCard.ts';
+import { createKnollingLayout, type KnollingGroup } from './game/knollingLayout.ts';
+import {
+  clearProgressKeepPrefs,
+  loadProgress,
+  resetToInitialProgress,
+  saveProgress,
+  type AppMode,
+  type PersistedProgress,
+} from './game/progressStorage.ts';
 import { getSnowmanBlueprint } from './model/blueprint.ts';
+import { BRICK_PALETTE } from './model/palette.ts';
+import type { BrickColorId, BuildStepId, BuildStepMeta } from './model/types.ts';
+
+type SheetSnap = 'collapsed' | 'half' | 'expanded';
+
+interface ToastNotice {
+  id: number;
+  text: string;
+  accent?: 'easter' | 'victory' | 'step';
+}
+
+/** 迷你积木俯视图标（克制表现零件颜色、尺寸比例与平砖/颗粒差异） */
+function BrickSwatch({
+  color,
+  w,
+  d,
+  isTile,
+}: {
+  color: BrickColorId;
+  w: number;
+  d: number;
+  isTile: boolean;
+}) {
+  const hex = BRICK_PALETTE[color].hex;
+  const cols = Math.min(d, 4);
+  const rows = Math.min(w, 2);
+  const dotCount = cols * rows;
+  const isLight = color === 'snow_white' || color === 'snow_shade' || color === 'eye_white';
+
+  return (
+    <span
+      className={`brick-swatch ${isTile ? 'is-tile' : ''} ${isLight ? 'is-light' : ''}`}
+      style={{
+        backgroundColor: hex,
+        gridTemplateColumns: `repeat(${cols}, 1fr)`,
+      }}
+      aria-hidden="true"
+    >
+      {!isTile &&
+        Array.from({ length: dotCount }).map((_, idx) => (
+          <span key={idx} className="brick-stud-dot" />
+        ))}
+    </span>
+  );
+}
 
 export function App() {
   const blueprint = useMemo(() => getSnowmanBlueprint(), []);
-  const stageContainerRef = useRef<HTMLDivElement | null>(null);
-  const stageRef = useRef<PreviewStage | null>(null);
+  const plan = useMemo(() => createBuildPlan(blueprint), [blueprint]);
+  const knollingLayout = useMemo(() => createKnollingLayout(blueprint), [blueprint]);
+  const knollingGroupMap = useMemo(
+    () => new Map<string, KnollingGroup>(knollingLayout.groups.map((g) => [g.key, g])),
+    [knollingLayout],
+  );
+  const stepMetaMap = useMemo(
+    () => new Map<BuildStepId, BuildStepMeta>(blueprint.steps.map((s) => [s.id, s])),
+    [blueprint],
+  );
+  const stepFirstSubStepIndex = useMemo(() => {
+    const map = new Map<BuildStepId, number>();
+    plan.subSteps.forEach((sub, idx) => {
+      if (!map.has(sub.stepId)) map.set(sub.stepId, idx);
+    });
+    return map;
+  }, [plan]);
+  const stepCumulativeBricks = useMemo(() => {
+    const map = new Map<BuildStepId, number>();
+    let acc = 0;
+    for (const step of blueprint.steps) {
+      acc += step.brickCount;
+      map.set(step.id, acc);
+    }
+    return map;
+  }, [blueprint]);
 
-  const totalSteps = blueprint.steps.length;
-  const [activePreset, setActivePreset] = useState<CameraPreset>('hero');
-  const [visibleStep, setVisibleStep] = useState<number>(totalSteps);
-  const [explode, setExplode] = useState<number>(0);
+  const initialProgress = useMemo(() => loadProgress(plan), [plan]);
+
+  const [progress, setProgress] = useState<PersistedProgress>(initialProgress);
+  const progressRef = useRef<PersistedProgress>(initialProgress);
+
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<BrickStage | null>(null);
+
+  // 开场未拆封礼盒贺卡阶段（sealed 未拆 -> flying 飞入左上角 -> opened 已展开）
+  const [giftStage, setGiftStage] = useState<'sealed' | 'flying' | 'opened'>(() =>
+    initialProgress.mode === 'intro' ? 'sealed' : 'opened',
+  );
+  const [greetingFlyStyle, setGreetingFlyStyle] = useState<React.CSSProperties | undefined>(
+    undefined,
+  );
+  const titleCardRef = useRef<HTMLDivElement | null>(null);
+  const greetingCardRef = useRef<HTMLDivElement | null>(null);
+  const giftFlyTimerRef = useRef<number | null>(null);
+
+  const [introFinished, setIntroFinished] = useState<boolean>(initialProgress.mode !== 'intro');
+  const [isTransitioning, setIsTransitioning] = useState<boolean>(false);
+
+  // 赏玩状态
+  const [explodeFactor, setExplodeFactor] = useState<number>(0);
+  const [cutawayShell, setCutawayShell] = useState<boolean>(false);
   const [suitOff, setSuitOff] = useState<boolean>(false);
   const [hideHat, setHideHat] = useState<boolean>(false);
-  const [cutawayCore, setCutawayCore] = useState<boolean>(false);
-  const [snowEnabled, setSnowEnabled] = useState<boolean>(true);
+  const [activePreset, setActivePreset] = useState<CameraPreset>('hero');
+  const [toast, setToast] = useState<ToastNotice | null>(null);
 
+  // 10 步说明书目录与只读回看态
+  const [showStepCatalog, setShowStepCatalog] = useState<boolean>(false);
+  const [reviewStepId, setReviewStepId] = useState<BuildStepId | null>(null);
+
+  // 3D Knolling 零件盘点与窄屏底部抽屉
+  const [knollingMode, setKnollingMode] = useState<boolean>(false);
+  const [isNarrowScreen, setIsNarrowScreen] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth <= 720,
+  );
+  const [showInventoryDrawer, setShowInventoryDrawer] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth > 900,
+  );
+  const [sheetSnap, setSheetSnap] = useState<SheetSnap>('collapsed');
+  const [sheetDragHeightPx, setSheetDragHeightPx] = useState<number | null>(null);
+  const sheetDragRef = useRef<{
+    pointerId: number;
+    startY: number;
+    startHeight: number;
+    moved: boolean;
+  } | null>(null);
+  const inventoryDrawerRef = useRef<HTMLElement | null>(null);
+  const inventoryRowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const [hoveredKnollingKey, setHoveredKnollingKey] = useState<string | null>(null);
+  const [selectedKnollingKey, setSelectedKnollingKey] = useState<string | null>(null);
+
+  // 纪念卡 / 透明背景导出浮层
+  const [showVictoryCard, setShowVictoryCard] = useState<boolean>(false);
+  const [exportMode, setExportMode] = useState<'card' | 'transparent'>('card');
+  const [victoryCardUrl, setVictoryCardUrl] = useState<string | null>(null);
+  const [transparentSnapshotUrl, setTransparentSnapshotUrl] = useState<string | null>(null);
+  const [isRenderingCard, setIsRenderingCard] = useState<boolean>(false);
+
+  // 自由拆玩物理推倒与重置二次确认
+  const [physicsMode, setPhysicsMode] = useState<PhysicsMode>('idle');
+  const [confirmingReset, setConfirmingReset] = useState<boolean>(false);
+  const resetConfirmTimerRef = useRef<number | null>(null);
+
+  // 各类定时器引用
+  const holdTimeoutRef = useRef<number | null>(null);
+  const holdIntervalRef = useRef<number | null>(null);
+  const waveIntervalRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const dockCameraTimerRef = useRef<number | null>(null);
+  const victoryCardTimerRef = useRef<number | null>(null);
+
+  const totalSubSteps = plan.subSteps.length;
+  const isAllCompleted = progress.completedSubSteps >= totalSubSteps;
+  const currentSubStep: BuildSubStep | null = isAllCompleted
+    ? null
+    : plan.subSteps[progress.completedSubSteps];
+
+  const placedTotalCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < progress.completedSubSteps; i++) {
+      count += plan.subSteps[i].bricks.length;
+    }
+    count += progress.currentPlacedIds.length;
+    return count;
+  }, [plan, progress.completedSubSteps, progress.currentPlacedIds.length]);
+
+  const percentDone = Math.round((placedTotalCount / plan.totalBricks) * 100);
+
+  const showToast = useCallback(
+    (text: string, accent: ToastNotice['accent'] = 'step', duration = 2800) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      setToast({ id: Date.now(), text, accent });
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+        toastTimerRef.current = null;
+      }, duration);
+    },
+    [],
+  );
+
+  const stopAutoTimers = useCallback(() => {
+    if (holdTimeoutRef.current !== null) {
+      window.clearTimeout(holdTimeoutRef.current);
+      holdTimeoutRef.current = null;
+    }
+    if (holdIntervalRef.current !== null) {
+      window.clearInterval(holdIntervalRef.current);
+      holdIntervalRef.current = null;
+    }
+    if (waveIntervalRef.current !== null) {
+      window.clearInterval(waveIntervalRef.current);
+      waveIntervalRef.current = null;
+    }
+  }, []);
+
+  const cancelTransitionTimers = useCallback(() => {
+    if (dockCameraTimerRef.current !== null) {
+      window.clearTimeout(dockCameraTimerRef.current);
+      dockCameraTimerRef.current = null;
+    }
+    if (victoryCardTimerRef.current !== null) {
+      window.clearTimeout(victoryCardTimerRef.current);
+      victoryCardTimerRef.current = null;
+    }
+    if (resetConfirmTimerRef.current !== null) {
+      window.clearTimeout(resetConfirmTimerRef.current);
+      resetConfirmTimerRef.current = null;
+    }
+    if (giftFlyTimerRef.current !== null) {
+      window.clearTimeout(giftFlyTimerRef.current);
+      giftFlyTimerRef.current = null;
+    }
+  }, []);
+
+  const openCommemorativeCard = useCallback(async () => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    setExportMode('card');
+    setShowVictoryCard(true);
+    setIsRenderingCard(true);
+    try {
+      const snapshotDataUrl = stage.captureSnapshotDataUrl();
+      const transparentUrl = stage.captureSnapshotDataUrl({ transparent: true });
+      const cardDataUrl = await renderCommemorativeCardPng({
+        snapshotDataUrl,
+        totalBricks: plan.totalBricks,
+        totalSteps: blueprint.steps.length,
+      });
+      setVictoryCardUrl(cardDataUrl);
+      setTransparentSnapshotUrl(transparentUrl);
+    } catch {
+      showToast('图片生成失败，请重试', 'step', 2200);
+      setShowVictoryCard(false);
+    } finally {
+      setIsRenderingCard(false);
+    }
+  }, [blueprint.steps.length, plan.totalBricks, showToast]);
+
+  const getActiveSubAssemblyStepId = useCallback(
+    (snap: PersistedProgress): BuildStepId | null => {
+      if (snap.mode !== 'building' || snap.completedSubSteps >= plan.subSteps.length) {
+        return null;
+      }
+      const stepId = plan.subSteps[snap.completedSubSteps].stepId;
+      return stepMetaMap.get(stepId)?.subAssemblyOffset ? stepId : null;
+    },
+    [plan, stepMetaMap],
+  );
+
+  const getSubStepFocusY = useCallback(
+    (sub: BuildSubStep): number => {
+      const baseFocus = (sub.minY + sub.maxY) * 0.5;
+      const offsetY = stepMetaMap.get(sub.stepId)?.subAssemblyOffset?.[1] ?? 0;
+      return baseFocus + (offsetY / blueprint.brickHeight) * 0.72;
+    },
+    [blueprint.brickHeight, stepMetaMap],
+  );
+
+  const getRecommendedCameraForStepId = useCallback(
+    (stepId: BuildStepId): CameraPreset => {
+      const idx = stepFirstSubStepIndex.get(stepId);
+      if (idx !== undefined) {
+        return plan.subSteps[idx].recommendedCamera;
+      }
+      return 'hero';
+    },
+    [plan, stepFirstSubStepIndex],
+  );
+
+  const computeBrickSets = useCallback(
+    (snap: PersistedProgress): { placedSet: Set<string>; ghostSet: Set<string> } => {
+      const placedSet = new Set<string>();
+      for (let i = 0; i < snap.completedSubSteps; i++) {
+        for (const b of plan.subSteps[i].bricks) {
+          placedSet.add(b.id);
+        }
+      }
+      for (const id of snap.currentPlacedIds) {
+        placedSet.add(id);
+      }
+
+      const ghostSet = new Set<string>();
+      if (snap.completedSubSteps < plan.subSteps.length) {
+        for (const b of plan.subSteps[snap.completedSubSteps].bricks) {
+          if (!placedSet.has(b.id)) {
+            ghostSet.add(b.id);
+          }
+        }
+      }
+      return { placedSet, ghostSet };
+    },
+    [plan],
+  );
+
+  const commitProgress = useCallback((next: PersistedProgress) => {
+    progressRef.current = next;
+    setProgress(next);
+    saveProgress(next);
+  }, []);
+
+  /** 拼放当前小节内的指定砖块（单块精准落位，支持长按连发与空格连拼） */
+  const placeBrickById = useCallback(
+    (brickId: string): boolean => {
+      const snap = progressRef.current;
+      if (snap.mode !== 'building') return false;
+      if (snap.completedSubSteps >= plan.subSteps.length) return false;
+
+      const sub = plan.subSteps[snap.completedSubSteps];
+      const targetBrick = sub.bricks.find((b) => b.id === brickId);
+      if (!targetBrick) return false;
+      if (snap.currentPlacedIds.includes(brickId)) return false;
+
+      brickAudio.playSnap(targetBrick.w * targetBrick.d);
+
+      const nextCurrentPlaced = [...snap.currentPlacedIds, brickId];
+      const finishedSubStep = nextCurrentPlaced.length >= sub.bricks.length;
+
+      let nextCompletedSubSteps = snap.completedSubSteps;
+      let nextMode: AppMode = 'building';
+      let finalCurrentPlaced = nextCurrentPlaced;
+      let dockedSubAssemblyStepId: BuildStepId | null = null;
+
+      if (finishedSubStep) {
+        nextCompletedSubSteps = snap.completedSubSteps + 1;
+        finalCurrentPlaced = [];
+
+        const isLastSubStepOfAll = nextCompletedSubSteps >= plan.subSteps.length;
+        const nextSub = isLastSubStepOfAll ? null : plan.subSteps[nextCompletedSubSteps];
+        const finishedMajorStep = !nextSub || nextSub.stepId !== sub.stepId;
+        const finishedMeta = stepMetaMap.get(sub.stepId);
+        const isFinishedSubAssembly =
+          finishedMajorStep && Boolean(finishedMeta?.subAssemblyOffset);
+
+        if (isFinishedSubAssembly) {
+          dockedSubAssemblyStepId = sub.stepId;
+        }
+
+        if (isLastSubStepOfAll) {
+          nextMode = 'showcase';
+          stopAutoTimers();
+          window.setTimeout(() => {
+            brickAudio.playVictory();
+            showToast(
+              `拼装完成！${GIFT_CARD_CONFIG.greeting} · 可一键「脱下雪人装」或「剖视蓝海星心」`,
+              'victory',
+              4800,
+            );
+          }, 180);
+        } else if (finishedMajorStep) {
+          if (sub.stepId === 5) {
+            // 第一幕高光仪式：完整卜卜落成！
+            brickAudio.playActOneComplete();
+            showToast(
+              finishedMeta?.storyNote ?? '第一幕达成！完整卜卜登场，接下来为它披上初雪外套',
+              'easter',
+              4500,
+            );
+          } else if (sub.stepId === 2) {
+            brickAudio.playStepDone();
+            showToast(
+              finishedMeta?.storyNote ?? '藏进雪人心底的五月天蓝海与金色星心已点亮！',
+              'easter',
+              3600,
+            );
+          } else if (isFinishedSubAssembly) {
+            showToast(`子装配完成 ·「${sub.stepTitle}」自动合体扣紧！`, 'easter', 2800);
+          } else {
+            brickAudio.playStepDone();
+            showToast(
+              finishedMeta?.storyNote
+                ? `完成步骤 ${sub.stepId} · ${finishedMeta.storyNote}`
+                : `完成步骤 ${sub.stepId} · ${sub.stepTitle}`,
+              'step',
+              2600,
+            );
+          }
+
+          if (nextSub) {
+            const moveCamera = () => {
+              const nextFocusY = getSubStepFocusY(nextSub);
+              setActivePreset(nextSub.recommendedCamera);
+              stageRef.current?.setCameraPreset(nextSub.recommendedCamera, false, nextFocusY);
+            };
+            if (isFinishedSubAssembly || sub.stepId === 5) {
+              if (dockCameraTimerRef.current !== null) {
+                window.clearTimeout(dockCameraTimerRef.current);
+              }
+              dockCameraTimerRef.current = window.setTimeout(() => {
+                dockCameraTimerRef.current = null;
+                moveCamera();
+              }, sub.stepId === 5 ? 950 : 680);
+            } else {
+              moveCamera();
+            }
+          }
+        } else {
+          brickAudio.playSubStepDone();
+          if (nextSub && Math.abs(nextSub.minY - sub.minY) >= 2) {
+            const nextFocusY = getSubStepFocusY(nextSub);
+            stageRef.current?.setCameraPreset(nextSub.recommendedCamera, false, nextFocusY);
+          }
+        }
+      }
+
+      const nextSnap: PersistedProgress = {
+        ...snap,
+        mode: nextMode,
+        completedSubSteps: nextCompletedSubSteps,
+        currentPlacedIds: finalCurrentPlaced,
+        hasCompletedOnce: snap.hasCompletedOnce || nextCompletedSubSteps >= plan.subSteps.length,
+      };
+      commitProgress(nextSnap);
+
+      if (nextMode === 'showcase') {
+        const { placedSet } = computeBrickSets(nextSnap);
+        stageRef.current?.syncBuildState(placedSet, new Set(), [brickId], null);
+        window.setTimeout(() => {
+          setSuitOff(false);
+          setHideHat(false);
+          setCutawayShell(false);
+          setActivePreset('hero');
+          stageRef.current?.playVictoryCelebration();
+        }, 260);
+        victoryCardTimerRef.current = window.setTimeout(() => {
+          victoryCardTimerRef.current = null;
+          void openCommemorativeCard();
+        }, 2950);
+      } else {
+        const { placedSet, ghostSet } = computeBrickSets(nextSnap);
+        const nextSubAssembly = getActiveSubAssemblyStepId(nextSnap);
+        stageRef.current?.syncBuildState(placedSet, ghostSet, [brickId], nextSubAssembly);
+        if (dockedSubAssemblyStepId !== null) {
+          stageRef.current?.triggerSubAssemblyDock(dockedSubAssemblyStepId);
+        }
+      }
+
+      return true;
+    },
+    [
+      commitProgress,
+      computeBrickSets,
+      getActiveSubAssemblyStepId,
+      getSubStepFocusY,
+      openCommemorativeCard,
+      plan,
+      showToast,
+      stepMetaMap,
+      stopAutoTimers,
+    ],
+  );
+
+  const placeNextInGroup = useCallback(
+    (groupKey: string): boolean => {
+      const snap = progressRef.current;
+      if (snap.mode !== 'building' || snap.completedSubSteps >= plan.subSteps.length) return false;
+      const sub = plan.subSteps[snap.completedSubSteps];
+      const group = sub.trayGroups.find((g) => g.key === groupKey);
+      if (!group) return false;
+      const placedSet = new Set(snap.currentPlacedIds);
+      const nextId = group.brickIds.find((id) => !placedSet.has(id));
+      if (!nextId) return false;
+      return placeBrickById(nextId);
+    },
+    [placeBrickById, plan],
+  );
+
+  const placeNextInSubStep = useCallback((): boolean => {
+    const snap = progressRef.current;
+    if (snap.mode !== 'building' || snap.completedSubSteps >= plan.subSteps.length) return false;
+    const sub = plan.subSteps[snap.completedSubSteps];
+    const placedSet = new Set(snap.currentPlacedIds);
+    const nextBrick = sub.bricks.find((b) => !placedSet.has(b.id));
+    if (!nextBrick) return false;
+    return placeBrickById(nextBrick.id);
+  }, [placeBrickById, plan]);
+
+  /** 初始化 Three.js 舞台 */
   useEffect(() => {
+    brickAudio.setMuted(initialProgress.muted);
+
     const el = stageContainerRef.current;
     if (!el) return;
-    const stage = new PreviewStage(el, blueprint);
+
+    const stage = new BrickStage(el, blueprint, knollingLayout, {
+      onGhostClick: (brickId) => {
+        placeBrickById(brickId);
+      },
+      onIntroBrickTick: (p) => {
+        brickAudio.playIntroWaveTick(p);
+      },
+      onIntroComplete: () => {
+        setIntroFinished(true);
+        brickAudio.playIntroFinish();
+      },
+      onKnollingSelect: (groupKey) => {
+        if (groupKey !== null) {
+          brickAudio.playSnap(2);
+        }
+        setSelectedKnollingKey((prev) => (prev === groupKey ? null : groupKey));
+      },
+      onSubAssemblyDocked: () => {
+        brickAudio.playSubAssemblyDock();
+      },
+      onHatTipSound: (takingOff) => {
+        brickAudio.playHatToggle(takingOff);
+      },
+      onPhysicsPoke: () => {
+        brickAudio.playPokeClatter();
+      },
+      onPhysicsRewindComplete: () => {
+        setPhysicsMode('idle');
+        setActivePreset('hero');
+        showToast(
+          `时光倒流完成！${plan.totalBricks.toLocaleString()} 块积木已完好合体`,
+          'step',
+          2200,
+        );
+      },
+    });
     stageRef.current = stage;
+    stage.setSnowEnabled(initialProgress.snowEnabled);
+
+    if (initialProgress.mode === 'intro') {
+      setIntroFinished(false);
+      stage.showSealedGiftBox();
+    } else if (initialProgress.mode === 'showcase') {
+      stage.enterShowcaseMode();
+    } else {
+      const { placedSet, ghostSet } = computeBrickSets(initialProgress);
+      stage.syncBuildState(
+        placedSet,
+        ghostSet,
+        [],
+        getActiveSubAssemblyStepId(initialProgress),
+      );
+      const sub = plan.subSteps[initialProgress.completedSubSteps];
+      if (sub) {
+        setActivePreset(sub.recommendedCamera);
+        stage.setCameraPreset(sub.recommendedCamera, true, getSubStepFocusY(sub));
+      }
+    }
+
     return () => {
+      stopAutoTimers();
+      cancelTransitionTimers();
       stage.dispose();
       stageRef.current = null;
     };
-  }, [blueprint]);
+  }, [
+    blueprint,
+    cancelTransitionTimers,
+    computeBrickSets,
+    getActiveSubAssemblyStepId,
+    getSubStepFocusY,
+    initialProgress,
+    knollingLayout,
+    placeBrickById,
+    plan,
+    showToast,
+    stopAutoTimers,
+  ]);
 
   useEffect(() => {
-    stageRef.current?.setMaxVisibleStep(visibleStep);
-  }, [visibleStep]);
+    stageRef.current?.setSnowEnabled(progress.snowEnabled);
+  }, [progress.snowEnabled]);
 
   useEffect(() => {
-    stageRef.current?.setExplode(explode);
-  }, [explode]);
+    if (
+      progress.mode === 'showcase' &&
+      !knollingMode &&
+      physicsMode === 'idle' &&
+      reviewStepId === null
+    ) {
+      stageRef.current?.setExplodeFactor(explodeFactor);
+    }
+  }, [explodeFactor, knollingMode, physicsMode, progress.mode, reviewStepId]);
 
   useEffect(() => {
-    stageRef.current?.setSuitOff(suitOff);
-  }, [suitOff]);
+    if (
+      progress.mode === 'showcase' &&
+      !knollingMode &&
+      physicsMode === 'idle' &&
+      reviewStepId === null
+    ) {
+      stageRef.current?.setHideOuterShell(cutawayShell);
+    }
+  }, [cutawayShell, knollingMode, physicsMode, progress.mode, reviewStepId]);
 
   useEffect(() => {
-    stageRef.current?.setHideHat(hideHat);
-  }, [hideHat]);
+    if (
+      progress.mode === 'showcase' &&
+      !knollingMode &&
+      physicsMode === 'idle' &&
+      reviewStepId === null
+    ) {
+      stageRef.current?.setSuitOff(suitOff);
+    }
+  }, [knollingMode, physicsMode, progress.mode, reviewStepId, suitOff]);
 
   useEffect(() => {
-    stageRef.current?.setHideOuterShell(cutawayCore);
-  }, [cutawayCore]);
+    if (
+      progress.mode === 'showcase' &&
+      !knollingMode &&
+      physicsMode === 'idle' &&
+      reviewStepId === null
+    ) {
+      stageRef.current?.setHideHat(hideHat);
+    }
+  }, [hideHat, knollingMode, physicsMode, progress.mode, reviewStepId]);
 
   useEffect(() => {
-    stageRef.current?.setSnowEnabled(snowEnabled);
-  }, [snowEnabled]);
+    const unlock = () => brickAudio.unlockOnUserGesture();
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock);
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 720px)');
+    const onChange = () => setIsNarrowScreen(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!knollingMode || !selectedKnollingKey || !showInventoryDrawer) return;
+    if (isNarrowScreen && sheetSnap === 'collapsed') return;
+    inventoryRowRefs.current
+      .get(selectedKnollingKey)
+      ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [isNarrowScreen, knollingMode, selectedKnollingKey, sheetSnap, showInventoryDrawer]);
+
+  useEffect(() => {
+    if (!showVictoryCard) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowVictoryCard(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showVictoryCard]);
+
+  const activeKnollingKey = selectedKnollingKey ?? hoveredKnollingKey;
+  const activeKnollingGroup = activeKnollingKey
+    ? knollingGroupMap.get(activeKnollingKey) ?? null
+    : null;
+
+  useEffect(() => {
+    if (progress.mode === 'showcase' && knollingMode) {
+      stageRef.current?.setKnollingHighlight(activeKnollingKey);
+    }
+  }, [activeKnollingKey, knollingMode, progress.mode]);
+
+  useEffect(() => {
+    if (progress.mode !== 'building' || reviewStepId !== null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      e.preventDefault();
+      placeNextInSubStep();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [placeNextInSubStep, progress.mode, reviewStepId]);
+
+  const handleStartFreshBuild = useCallback(() => {
+    if (isTransitioning) return;
+    stopAutoTimers();
+    cancelTransitionTimers();
+    setIsTransitioning(true);
+    setReviewStepId(null);
+    setShowStepCatalog(false);
+    setShowVictoryCard(false);
+    setPhysicsMode('idle');
+    setKnollingMode(false);
+    setHoveredKnollingKey(null);
+    setSelectedKnollingKey(null);
+    setExplodeFactor(0);
+    setCutawayShell(false);
+    setSuitOff(false);
+    setHideHat(false);
+    brickAudio.playDisassemble();
+
+    stageRef.current?.playDisassembleTransition(() => {
+      const fresh = clearProgressKeepPrefs(
+        progressRef.current.muted,
+        progressRef.current.snowEnabled,
+        progressRef.current.hasCompletedOnce,
+      );
+      progressRef.current = fresh;
+      setProgress(fresh);
+      const { placedSet, ghostSet } = computeBrickSets(fresh);
+      stageRef.current?.syncBuildState(
+        placedSet,
+        ghostSet,
+        [],
+        getActiveSubAssemblyStepId(fresh),
+      );
+      const firstSub = plan.subSteps[0];
+      setActivePreset('hero');
+      stageRef.current?.setCameraPreset(
+        'hero',
+        false,
+        firstSub ? getSubStepFocusY(firstSub) : 2,
+      );
+      setIsTransitioning(false);
+      showToast('第 1 步：纯白初雪底座 · 点击画布虚影或下方零件开始拼装', 'step', 2800);
+    });
+  }, [
+    cancelTransitionTimers,
+    computeBrickSets,
+    getActiveSubAssemblyStepId,
+    getSubStepFocusY,
+    isTransitioning,
+    plan.subSteps,
+    showToast,
+    stopAutoTimers,
+  ]);
+
+  const handleUnboxGift = useCallback(() => {
+    if (giftStage !== 'sealed') return;
+    brickAudio.unlockOnUserGesture();
+    brickAudio.playGiftUnbox();
+
+    const cardEl = greetingCardRef.current;
+    const targetEl = titleCardRef.current;
+    if (cardEl && targetEl) {
+      const cardRect = cardEl.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      const dx =
+        targetRect.left + targetRect.width * 0.5 - (cardRect.left + cardRect.width * 0.5);
+      const dy =
+        targetRect.top + targetRect.height * 0.5 - (cardRect.top + cardRect.height * 0.5);
+      const scale = Math.max(
+        0.28,
+        Math.min(0.68, targetRect.width / Math.max(cardRect.width, 1)),
+      );
+      setGreetingFlyStyle({
+        transform: `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px) scale(${scale.toFixed(3)})`,
+        opacity: 0,
+      });
+    } else {
+      setGreetingFlyStyle({ transform: 'translate(-220px, -260px) scale(0.38)', opacity: 0 });
+    }
+
+    setGiftStage('flying');
+    setIntroFinished(false);
+    stageRef.current?.playUnboxToIntro();
+
+    if (giftFlyTimerRef.current !== null) {
+      window.clearTimeout(giftFlyTimerRef.current);
+    }
+    giftFlyTimerRef.current = window.setTimeout(() => {
+      giftFlyTimerRef.current = null;
+      setGiftStage('opened');
+      setGreetingFlyStyle(undefined);
+    }, 520);
+  }, [giftStage]);
+
+  const handleReplayIntro = useCallback(() => {
+    stopAutoTimers();
+    cancelTransitionTimers();
+    brickAudio.unlockOnUserGesture();
+    setGiftStage('opened');
+    setGreetingFlyStyle(undefined);
+    setIntroFinished(false);
+    setConfirmingReset(false);
+    setReviewStepId(null);
+    setShowStepCatalog(false);
+    setShowVictoryCard(false);
+    setPhysicsMode('idle');
+    setExplodeFactor(0);
+    setCutawayShell(false);
+    setSuitOff(false);
+    setHideHat(false);
+    const next: PersistedProgress = { ...progressRef.current, mode: 'intro' };
+    commitProgress(next);
+    stageRef.current?.playIntroShowcase();
+  }, [cancelTransitionTimers, commitProgress, stopAutoTimers]);
+
+  const handleResetToInitial = useCallback(() => {
+    const hasPartialBuild =
+      progressRef.current.mode === 'building' &&
+      (progressRef.current.completedSubSteps > 0 ||
+        progressRef.current.currentPlacedIds.length > 0);
+    if (hasPartialBuild && !confirmingReset) {
+      setConfirmingReset(true);
+      if (resetConfirmTimerRef.current !== null) {
+        window.clearTimeout(resetConfirmTimerRef.current);
+      }
+      resetConfirmTimerRef.current = window.setTimeout(() => {
+        resetConfirmTimerRef.current = null;
+        setConfirmingReset(false);
+      }, 3200);
+      return;
+    }
+
+    stopAutoTimers();
+    cancelTransitionTimers();
+    setConfirmingReset(false);
+    setReviewStepId(null);
+    setShowStepCatalog(false);
+    setShowVictoryCard(false);
+    setKnollingMode(false);
+    setHoveredKnollingKey(null);
+    setSelectedKnollingKey(null);
+    setPhysicsMode('idle');
+    setExplodeFactor(0);
+    setCutawayShell(false);
+    setSuitOff(false);
+    setHideHat(false);
+    setIntroFinished(false);
+    setGiftStage('sealed');
+    setGreetingFlyStyle(undefined);
+    setActivePreset('hero');
+
+    const fresh = resetToInitialProgress();
+    progressRef.current = fresh;
+    setProgress(fresh);
+    brickAudio.setMuted(false);
+    brickAudio.unlockOnUserGesture();
+    stageRef.current?.setSnowEnabled(true);
+    stageRef.current?.showSealedGiftBox();
+  }, [cancelTransitionTimers, confirmingReset, stopAutoTimers]);
+
+  const handleEnterShowcase = useCallback(() => {
+    stopAutoTimers();
+    cancelTransitionTimers();
+    setReviewStepId(null);
+    setShowStepCatalog(false);
+    setPhysicsMode('idle');
+    setKnollingMode(false);
+    setHoveredKnollingKey(null);
+    setSelectedKnollingKey(null);
+    const next: PersistedProgress = { ...progressRef.current, mode: 'showcase' };
+    commitProgress(next);
+    stageRef.current?.enterShowcaseMode();
+    setActivePreset('hero');
+    stageRef.current?.setCameraPreset('hero');
+  }, [cancelTransitionTimers, commitProgress, stopAutoTimers]);
+
+  const handleToggleKnolling = useCallback(() => {
+    if (progressRef.current.mode !== 'showcase') return;
+    cancelTransitionTimers();
+    setReviewStepId(null);
+    setShowStepCatalog(false);
+    setShowVictoryCard(false);
+    setPhysicsMode('idle');
+    setKnollingMode((prev) => {
+      const next = !prev;
+      setHoveredKnollingKey(null);
+      setSelectedKnollingKey(null);
+      setSheetDragHeightPx(null);
+      if (next) {
+        setExplodeFactor(0);
+        setCutawayShell(false);
+        setSuitOff(false);
+        setHideHat(false);
+        if (window.innerWidth <= 720) {
+          setShowInventoryDrawer(true);
+          setSheetSnap('collapsed');
+        }
+        setActivePreset('knolling');
+        brickAudio.playDisassemble();
+        stageRef.current?.setKnollingActive(true);
+      } else {
+        setActivePreset('hero');
+        brickAudio.playStepDone();
+        stageRef.current?.setKnollingActive(false);
+      }
+      return next;
+    });
+  }, [cancelTransitionTimers]);
+
+  const getSnapHeightPx = useCallback((snap: SheetSnap): number => {
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 760;
+    if (snap === 'collapsed') return 54;
+    if (snap === 'half') return Math.round(vh * 0.42);
+    return Math.round(vh * 0.72);
+  }, []);
+
+  const handleSheetPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isNarrowScreen) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const currentH =
+      inventoryDrawerRef.current?.getBoundingClientRect().height ?? getSnapHeightPx(sheetSnap);
+    sheetDragRef.current = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      startHeight: currentH,
+      moved: false,
+    };
+  };
+
+  const handleSheetPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = sheetDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dy = drag.startY - e.clientY;
+    if (Math.abs(dy) > 5) drag.moved = true;
+    if (!drag.moved) return;
+    const maxH = Math.round(window.innerHeight * 0.78);
+    setSheetDragHeightPx(Math.max(52, Math.min(maxH, drag.startHeight + dy)));
+  };
+
+  const handleSheetPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = sheetDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    sheetDragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+
+    if (!drag.moved) {
+      setSheetDragHeightPx(null);
+      setSheetSnap((prev) =>
+        prev === 'collapsed' ? 'half' : prev === 'half' ? 'expanded' : 'collapsed',
+      );
+      return;
+    }
+
+    const finalH = sheetDragHeightPx ?? drag.startHeight;
+    const candidates: SheetSnap[] = ['collapsed', 'half', 'expanded'];
+    let best: SheetSnap = 'half';
+    let bestDist = Infinity;
+    for (const snap of candidates) {
+      const dist = Math.abs(finalH - getSnapHeightPx(snap));
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = snap;
+      }
+    }
+    setSheetDragHeightPx(null);
+    setSheetSnap(best);
+  };
+
+  const handleResumeBuild = useCallback(() => {
+    stopAutoTimers();
+    cancelTransitionTimers();
+    setReviewStepId(null);
+    setShowStepCatalog(false);
+    setShowVictoryCard(false);
+    setPhysicsMode('idle');
+    setKnollingMode(false);
+    setHoveredKnollingKey(null);
+    setSelectedKnollingKey(null);
+    setExplodeFactor(0);
+    setCutawayShell(false);
+    setSuitOff(false);
+    setHideHat(false);
+    const next: PersistedProgress = { ...progressRef.current, mode: 'building' };
+    commitProgress(next);
+    const { placedSet, ghostSet } = computeBrickSets(next);
+    stageRef.current?.syncBuildState(
+      placedSet,
+      ghostSet,
+      [],
+      getActiveSubAssemblyStepId(next),
+    );
+    const sub = plan.subSteps[next.completedSubSteps];
+    if (sub) {
+      setActivePreset(sub.recommendedCamera);
+      stageRef.current?.setCameraPreset(sub.recommendedCamera, false, getSubStepFocusY(sub));
+    }
+  }, [
+    cancelTransitionTimers,
+    commitProgress,
+    computeBrickSets,
+    getActiveSubAssemblyStepId,
+    getSubStepFocusY,
+    plan,
+    stopAutoTimers,
+  ]);
+
+  const handlePreviewStep = useCallback(
+    (stepId: BuildStepId) => {
+      stopAutoTimers();
+      cancelTransitionTimers();
+      setKnollingMode(false);
+      setShowVictoryCard(false);
+      setPhysicsMode('idle');
+      setExplodeFactor(0);
+      setCutawayShell(false);
+      setSuitOff(false);
+      setHideHat(false);
+      setReviewStepId(stepId);
+      stageRef.current?.enterReviewStep(stepId);
+      const preset = getRecommendedCameraForStepId(stepId);
+      setActivePreset(preset);
+      stageRef.current?.setCameraPreset(preset, false);
+    },
+    [cancelTransitionTimers, getRecommendedCameraForStepId, stopAutoTimers],
+  );
+
+  const handleExitReview = useCallback(() => {
+    setReviewStepId(null);
+    const snap = progressRef.current;
+    if (snap.mode === 'showcase') {
+      stageRef.current?.enterShowcaseMode();
+      setActivePreset('hero');
+      stageRef.current?.setCameraPreset('hero', false);
+    } else if (snap.mode === 'building') {
+      const { placedSet, ghostSet } = computeBrickSets(snap);
+      stageRef.current?.syncBuildState(
+        placedSet,
+        ghostSet,
+        [],
+        getActiveSubAssemblyStepId(snap),
+      );
+      const sub = plan.subSteps[snap.completedSubSteps];
+      if (sub) {
+        setActivePreset(sub.recommendedCamera);
+        stageRef.current?.setCameraPreset(sub.recommendedCamera, false, getSubStepFocusY(sub));
+      }
+    }
+  }, [computeBrickSets, getActiveSubAssemblyStepId, getSubStepFocusY, plan]);
+
+  const handleJumpBuildToStep = useCallback(
+    (stepId: BuildStepId) => {
+      stopAutoTimers();
+      const targetSubIndex = stepFirstSubStepIndex.get(stepId) ?? 0;
+      const next: PersistedProgress = {
+        ...progressRef.current,
+        mode: 'building',
+        completedSubSteps: targetSubIndex,
+        currentPlacedIds: [],
+      };
+      commitProgress(next);
+      setReviewStepId(null);
+      setShowStepCatalog(false);
+      setPhysicsMode('idle');
+      setKnollingMode(false);
+      setExplodeFactor(0);
+      setCutawayShell(false);
+      setSuitOff(false);
+      setHideHat(false);
+
+      const { placedSet, ghostSet } = computeBrickSets(next);
+      stageRef.current?.syncBuildState(
+        placedSet,
+        ghostSet,
+        [],
+        getActiveSubAssemblyStepId(next),
+      );
+      const sub = plan.subSteps[targetSubIndex];
+      if (sub) {
+        setActivePreset(sub.recommendedCamera);
+        stageRef.current?.setCameraPreset(sub.recommendedCamera, false, getSubStepFocusY(sub));
+        showToast(`已定位至步骤 ${stepId} · ${sub.stepTitle}`, 'step', 2200);
+      }
+    },
+    [
+      commitProgress,
+      computeBrickSets,
+      getActiveSubAssemblyStepId,
+      getSubStepFocusY,
+      plan,
+      showToast,
+      stepFirstSubStepIndex,
+      stopAutoTimers,
+    ],
+  );
+
+  const handleCompleteCurrentSubStep = useCallback(() => {
+    stopAutoTimers();
+    const targetSubIndex = progressRef.current.completedSubSteps;
+    if (targetSubIndex >= plan.subSteps.length) return;
+
+    placeNextInSubStep();
+    waveIntervalRef.current = window.setInterval(() => {
+      if (
+        progressRef.current.mode !== 'building' ||
+        progressRef.current.completedSubSteps !== targetSubIndex
+      ) {
+        stopAutoTimers();
+        return;
+      }
+      const ok = placeNextInSubStep();
+      if (!ok) stopAutoTimers();
+    }, 36);
+  }, [placeNextInSubStep, plan, stopAutoTimers]);
+
+  const handleTrayPointerDown = (group: TrayPartGroup) => {
+    stopAutoTimers();
+    placeNextInGroup(group.key);
+
+    holdTimeoutRef.current = window.setTimeout(() => {
+      holdIntervalRef.current = window.setInterval(() => {
+        const ok = placeNextInGroup(group.key);
+        if (!ok) stopAutoTimers();
+      }, 72);
+    }, 210);
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !progressRef.current.muted;
+    brickAudio.setMuted(nextMuted);
+    commitProgress({ ...progressRef.current, muted: nextMuted });
+  };
+
+  const handleToggleSnow = () => {
+    const nextSnow = !progressRef.current.snowEnabled;
+    commitProgress({ ...progressRef.current, snowEnabled: nextSnow });
+  };
+
+  const handleToggleSuit = () => {
+    const nextOff = !suitOff;
+    setSuitOff(nextOff);
+    if (nextOff) setHideHat(false);
+    brickAudio.playSuitToggle(nextOff);
+    if (nextOff) {
+      showToast('已脱下雪人装 · 526 块完整卜卜坐落雪地之上', 'easter', 2600);
+    }
+  };
+
+  const handleToggleHat = () => {
+    const nextHide = !hideHat;
+    setHideHat(nextHide);
+    brickAudio.playHatToggle(nextHide);
+  };
 
   const handlePreset = (preset: CameraPreset) => {
     setActivePreset(preset);
-    stageRef.current?.setCameraPreset(preset);
+    const focusY =
+      reviewStepId === null && progressRef.current.mode === 'building' && currentSubStep
+        ? getSubStepFocusY(currentSubStep)
+        : undefined;
+    stageRef.current?.setCameraPreset(preset, false, focusY);
   };
 
-  const currentStepMeta = blueprint.steps[visibleStep - 1];
+  const handleExportSnapshot = () => {
+    const filename = knollingMode ? 'mojo-snowman-inventory.png' : 'mojo-snowman-bricks.png';
+    stageRef.current?.exportSnapshotPng(filename);
+    showToast(`高清图片已保存为 ${filename}`, 'step', 2200);
+  };
+
+  const handleDownloadVictoryCard = () => {
+    const targetUrl = exportMode === 'card' ? victoryCardUrl : transparentSnapshotUrl;
+    if (!targetUrl) return;
+    const filename =
+      exportMode === 'card'
+        ? `mojo-snowman-set-${GIFT_CARD_CONFIG.setCode}-card.png`
+        : 'mojo-snowman-transparent.png';
+    downloadDataUrlPng(targetUrl, filename);
+    showToast(`图片已保存为 ${filename}`, 'victory', 2400);
+  };
+
+  const handleTriggerPhysicsCollapse = () => {
+    if (progressRef.current.mode !== 'showcase') return;
+    stopAutoTimers();
+    cancelTransitionTimers();
+    setReviewStepId(null);
+    setShowStepCatalog(false);
+    setShowVictoryCard(false);
+    setKnollingMode(false);
+    setExplodeFactor(0);
+    setCutawayShell(false);
+    setSuitOff(false);
+    setHideHat(false);
+    setPhysicsMode('collapsed');
+    setActivePreset('hero');
+    brickAudio.playCollapseClatter();
+    stageRef.current?.triggerPhysicsCollapse();
+  };
+
+  const handleTriggerPhysicsRewind = () => {
+    if (physicsMode !== 'collapsed') return;
+    setPhysicsMode('rewinding');
+    brickAudio.playRewind();
+    stageRef.current?.triggerPhysicsRewind();
+  };
+
+  const activeExportUrl = exportMode === 'card' ? victoryCardUrl : transparentSnapshotUrl;
+
+  const currentPlacedSet = useMemo(
+    () => new Set(progress.currentPlacedIds),
+    [progress.currentPlacedIds],
+  );
+
+  const currentSubRemaining = currentSubStep
+    ? currentSubStep.bricks.length - progress.currentPlacedIds.length
+    : 0;
+
+  const isCurrentSubAssembly = Boolean(
+    currentSubStep && stepMetaMap.get(currentSubStep.stepId)?.subAssemblyOffset,
+  );
+  const activeStepIdForCatalog: BuildStepId | null = isAllCompleted
+    ? null
+    : currentSubStep?.stepId ?? null;
+  const reviewStepMeta = reviewStepId ? stepMetaMap.get(reviewStepId) ?? null : null;
 
   return (
-    <main className="studio-root">
-      <div className="stage-canvas" ref={stageContainerRef} aria-label="卜卜雪人 3D 积木预览画布" />
+    <main className="studio-shell">
+      <div
+        ref={stageContainerRef}
+        className="stage-viewport"
+        aria-label="卜卜雪人积木工坊 3D 交互画布"
+      />
 
-      {/* 顶部克制标题与视角切换条 */}
+      {/* 顶部极简导航与进度栏 */}
       <header className="top-bar">
-        <div className="title-card">
-          <div className="title-row">
-            <h1 className="app-title">卜卜雪人 · 冬日初雪</h1>
-            <span className="phase-badge">Phase 1 双形态审定</span>
+        {reviewStepMeta ? (
+          <div className="title-card progress-card">
+            <div className="title-row">
+              <span className="step-pill">
+                回看 {reviewStepMeta.id} / {blueprint.steps.length}
+              </span>
+              <h1 className="title-text">{reviewStepMeta.title}</h1>
+              {reviewStepMeta.subAssemblyOffset && (
+                <span className="subassembly-badge">子装配体</span>
+              )}
+            </div>
+            <div className="meta-line">
+              <span>{reviewStepMeta.subtitle}</span>
+              <span>·</span>
+              <span>只读预览（不改当前进度）</span>
+            </div>
           </div>
-          <p className="app-meta">
-            {blueprint.validation.totalBricks.toLocaleString()} 块实体咬合积木 · {totalSteps} 步组装 · 内藏完整原版卜卜
-          </p>
-        </div>
+        ) : progress.mode === 'building' && currentSubStep ? (
+          <div className="title-card progress-card">
+            <div className="title-row">
+              <span className="step-pill">
+                步骤 {currentSubStep.stepId} / {blueprint.steps.length}
+              </span>
+              <h1 className="title-text">{currentSubStep.stepTitle}</h1>
+              {currentSubStep.partTotalInStep > 1 && (
+                <span className="substep-badge">
+                  第 {currentSubStep.partIndexInStep}/{currentSubStep.partTotalInStep} 节
+                </span>
+              )}
+              {isCurrentSubAssembly && <span className="subassembly-badge">子装配体</span>}
+              <button
+                type="button"
+                className={`reset-initial-btn ${confirmingReset ? 'is-confirming' : ''}`}
+                onClick={handleResetToInitial}
+                title="清空全部进度并回到最初始开场状态"
+              >
+                {confirmingReset ? '确认重置？' : '重置'}
+              </button>
+            </div>
+            <div className="progress-track-row">
+              <div className="progress-track" aria-hidden="true">
+                <div className="progress-fill" style={{ width: `${percentDone}%` }} />
+              </div>
+              <span className="progress-num">
+                {placedTotalCount.toLocaleString()} / {plan.totalBricks.toLocaleString()} ({percentDone}%)
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div
+            ref={titleCardRef}
+            className={`title-card ${
+              progress.mode === 'intro' && giftStage !== 'opened' ? 'is-hidden-for-gift' : ''
+            }`}
+          >
+            <div className="title-row">
+              <h1 className="title-text">
+                {progress.mode === 'showcase' && physicsMode !== 'idle'
+                  ? '卜卜雪人 · 自由拆玩'
+                  : progress.mode === 'showcase' && knollingMode
+                    ? '卜卜雪人 · 零件盘点'
+                    : progress.mode === 'showcase' && suitOff
+                      ? '完整卜卜 · 积木工坊'
+                      : GIFT_CARD_CONFIG.title}
+              </h1>
+              {progress.mode === 'showcase' && physicsMode !== 'idle' && (
+                <span className="step-pill">物理推倒</span>
+              )}
+              {progress.mode === 'showcase' && physicsMode === 'idle' && knollingMode && (
+                <span className="step-pill">3D Knolling</span>
+              )}
+              {progress.mode === 'showcase' &&
+                physicsMode === 'idle' &&
+                !knollingMode &&
+                isAllCompleted && <span className="status-tag">已完工</span>}
+              {progress.mode !== 'intro' && !knollingMode && physicsMode === 'idle' && (
+                <button
+                  type="button"
+                  className="reset-initial-btn"
+                  onClick={handleResetToInitial}
+                  title="清空全部进度并回到最初始开场状态"
+                >
+                  重置
+                </button>
+              )}
+            </div>
+            <div className="meta-line">
+              {progress.mode === 'showcase' && physicsMode !== 'idle' ? (
+                <>
+                  <span>已散落 {plan.totalBricks.toLocaleString()} 块积木</span>
+                  <span>·</span>
+                  <span>点击任意散砖可拨动推开</span>
+                </>
+              ) : progress.mode === 'showcase' && knollingMode ? (
+                <>
+                  <span>共 {knollingLayout.totalBricks.toLocaleString()} 块</span>
+                  <span>·</span>
+                  <span>{knollingLayout.colorSummaries.length} 种颜色</span>
+                  <span>·</span>
+                  <span>{knollingLayout.groups.length} 种规格</span>
+                </>
+              ) : progress.mode === 'intro' ? (
+                <>
+                  <span>{plan.totalBricks.toLocaleString()} PCS</span>
+                  <span>·</span>
+                  <span>{GIFT_CARD_CONFIG.editionBadge}</span>
+                  <span>·</span>
+                  <span className="meta-greeting">{GIFT_CARD_CONFIG.greeting}</span>
+                </>
+              ) : (
+                <>
+                  <span>{plan.totalBricks.toLocaleString()} 块实体级咬合积木</span>
+                  <span>·</span>
+                  <span>内藏完整卜卜与蓝海星心</span>
+                </>
+              )}
+            </div>
+          </div>
+        )}
 
-        <nav className="toolbar" aria-label="机位与审定开关">
-          {(
-            [
-              ['hero', '45°'],
-              ['front', '正面'],
-              ['side', '侧面'],
-              ['back', '背面'],
-              ['top', '俯视'],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={`tool-btn ${activePreset === id ? 'is-active' : ''}`}
-              onClick={() => handlePreset(id)}
-            >
-              {label}
-            </button>
-          ))}
-          <span className="tool-divider" aria-hidden="true" />
+        <nav
+          className={`toolbar-group ${
+            progress.mode !== 'intro' && !knollingMode && physicsMode === 'idle'
+              ? 'is-mobile-grid'
+              : 'is-mobile-row'
+          }`}
+          aria-label="视角与工具"
+        >
+          {progress.mode === 'showcase' && knollingMode ? (
+            <>
+              {(
+                [
+                  ['knolling', '斜俯视'],
+                  ['top', '顶视'],
+                ] as Array<[CameraPreset, string]>
+              ).map(([preset, label]) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className={`icon-btn ${activePreset === preset ? 'is-active' : ''}`}
+                  onClick={() => handlePreset(preset)}
+                >
+                  {label}
+                </button>
+              ))}
+              <button
+                type="button"
+                className={`icon-btn ${
+                  showInventoryDrawer && (!isNarrowScreen || sheetSnap !== 'collapsed')
+                    ? 'is-active'
+                    : ''
+                }`}
+                onClick={() => {
+                  if (isNarrowScreen) {
+                    setShowInventoryDrawer(true);
+                    setSheetSnap((prev) => (prev === 'collapsed' ? 'half' : 'collapsed'));
+                  } else {
+                    setShowInventoryDrawer((prev) => !prev);
+                  }
+                }}
+              >
+                分类清单
+              </button>
+            </>
+          ) : (
+            progress.mode !== 'intro' &&
+            (
+              [
+                ['hero', '45°'],
+                ['front', '正面'],
+                ['side', '侧面'],
+                ['back', '背面'],
+              ] as Array<[CameraPreset, string]>
+            ).map(([preset, label]) => (
+              <button
+                key={preset}
+                type="button"
+                className={`icon-btn ${activePreset === preset ? 'is-active' : ''}`}
+                onClick={() => handlePreset(preset)}
+              >
+                {label}
+              </button>
+            ))
+          )}
+
+          {progress.mode !== 'intro' &&
+            !(progress.mode === 'showcase' && (knollingMode || physicsMode !== 'idle')) && (
+              <button
+                type="button"
+                className={`icon-btn ${showStepCatalog || reviewStepId !== null ? 'is-active' : ''}`}
+                onClick={() => setShowStepCatalog((prev) => !prev)}
+              >
+                步骤目录
+              </button>
+            )}
+
           <button
             type="button"
-            className={`tool-btn ${snowEnabled ? 'is-active' : ''}`}
-            onClick={() => setSnowEnabled((v) => !v)}
+            className={`icon-btn ${progress.snowEnabled ? 'is-active' : ''}`}
+            onClick={handleToggleSnow}
           >
-            {snowEnabled ? '飘雪开' : '飘雪关'}
+            {progress.snowEnabled ? '飘雪开' : '飘雪关'}
           </button>
+
+          <button
+            type="button"
+            className={`icon-btn ${progress.muted ? 'is-muted' : ''}`}
+            onClick={handleToggleMute}
+            aria-label={progress.muted ? '开启音效' : '静音'}
+          >
+            {progress.muted ? '静音' : '音效开'}
+          </button>
+
+          {progress.mode === 'building' && (
+            <button type="button" className="icon-btn" onClick={handleEnterShowcase}>
+              看成品
+            </button>
+          )}
+
+          {progress.mode === 'showcase' && !isAllCompleted && (
+            <button type="button" className="icon-btn is-primary-soft" onClick={handleResumeBuild}>
+              {isNarrowScreen ? `续拼 ${percentDone}%` : `继续拼搭 (${percentDone}%)`}
+            </button>
+          )}
         </nav>
       </header>
 
-      {/* 底部审定台：步骤滑块 + 爆炸滑块 + 三层形态切换 */}
-      <section className="bottom-dock" aria-label="模型检视控制台">
-        <div className="sliders-row">
-          <label className="slider-control">
-            <span className="slider-label">
-              <strong>
-                步骤 {String(visibleStep).padStart(2, '0')} / {totalSteps}
-              </strong>
-              <span className="slider-sub">
-                {currentStepMeta.title} · {currentStepMeta.subtitle}
-              </span>
-            </span>
-            <input
-              type="range"
-              min={1}
-              max={totalSteps}
-              step={1}
-              value={visibleStep}
-              onChange={(e) => setVisibleStep(Number(e.target.value))}
-            />
-          </label>
-
-          <label className="slider-control is-compact">
-            <span className="slider-label">
-              <strong>爆炸视图</strong>
-              <span className="slider-sub">{Math.round(explode * 100)}%</span>
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
-              value={explode}
-              onChange={(e) => setExplode(Number(e.target.value))}
-            />
-          </label>
+      {/* 轻柔非阻塞提示 */}
+      {toast && (
+        <div
+          key={toast.id}
+          className={`toast-banner toast-${toast.accent ?? 'step'}`}
+          role="status"
+          aria-live="polite"
+        >
+          {toast.text}
         </div>
+      )}
 
-        <div className="actions-row">
-          <button
-            type="button"
-            className={`action-btn ${suitOff ? 'is-active' : ''}`}
-            onClick={() => {
-              setSuitOff((v) => !v);
-              setVisibleStep(totalSteps);
-            }}
-          >
-            {suitOff ? '穿上雪人装' : '脱下雪人装'}
-          </button>
-          {!suitOff && (
+      {/* 零件盘点浮标 */}
+      {progress.mode === 'showcase' && knollingMode && activeKnollingGroup && (
+        <div className="knolling-pill" role="status" aria-live="polite">
+          <BrickSwatch
+            color={activeKnollingGroup.color}
+            w={activeKnollingGroup.shortSide}
+            d={activeKnollingGroup.longSide}
+            isTile={activeKnollingGroup.isTile}
+          />
+          <span className="knolling-pill-title">
+            {activeKnollingGroup.colorLabel} · {activeKnollingGroup.shortSide}×
+            {activeKnollingGroup.longSide}
+            {activeKnollingGroup.isTile ? ' 平砖' : ''}
+          </span>
+          <span className="knolling-pill-count">
+            {activeKnollingGroup.count} 块 (
+            {((activeKnollingGroup.count / knollingLayout.totalBricks) * 100).toFixed(1)}%)
+          </span>
+          {selectedKnollingKey && (
             <button
               type="button"
-              className={`action-btn ${hideHat ? 'is-active' : ''}`}
-              onClick={() => setHideHat((v) => !v)}
+              className="knolling-clear-btn"
+              onClick={() => setSelectedKnollingKey(null)}
+              aria-label="取消高亮锁定"
             >
-              {hideHat ? '戴上小橘帽' : '摘下小橘帽'}
+              取消
             </button>
           )}
-          <button
-            type="button"
-            className={`action-btn ${cutawayCore ? 'is-active' : ''}`}
-            onClick={() => setCutawayCore((v) => !v)}
-          >
-            {cutawayCore ? '恢复外壳' : '剖视蓝海星心'}
-          </button>
         </div>
-      </section>
+      )}
+
+      {/* 零件盘点统计清单（桌面右侧 / 窄屏可拖拽底部抽屉） */}
+      {progress.mode === 'showcase' && knollingMode && showInventoryDrawer && (
+        <aside
+          ref={inventoryDrawerRef}
+          className={`inventory-drawer ${
+            isNarrowScreen ? `is-bottom-sheet snap-${sheetSnap}` : ''
+          } ${sheetDragHeightPx !== null ? 'is-dragging' : ''}`}
+          style={
+            isNarrowScreen && sheetDragHeightPx !== null
+              ? { height: `${sheetDragHeightPx}px` }
+              : undefined
+          }
+          aria-label="积木分类统计清单"
+        >
+          <div
+            className={`inventory-drawer-header ${isNarrowScreen ? 'sheet-drag-handle' : ''}`}
+            onPointerDown={handleSheetPointerDown}
+            onPointerMove={handleSheetPointerMove}
+            onPointerUp={handleSheetPointerUp}
+            onPointerCancel={handleSheetPointerUp}
+          >
+            {isNarrowScreen && <span className="sheet-grab-bar" aria-hidden="true" />}
+            <div className="inventory-header-row">
+              <span className="inventory-drawer-title">分类统计清单</span>
+              <span className="inventory-drawer-total">
+                {knollingLayout.totalBricks.toLocaleString()} 块
+                {isNarrowScreen
+                  ? sheetSnap === 'collapsed'
+                    ? ' · 上滑展开'
+                    : ' · 下滑收起'
+                  : ''}
+              </span>
+            </div>
+          </div>
+          <div className="inventory-drawer-body">
+            {knollingLayout.colorSummaries.map((cs) => (
+              <div key={cs.color} className="inventory-color-block">
+                <div className="inventory-color-head">
+                  <span className="inventory-color-dot" style={{ backgroundColor: cs.hex }} />
+                  <span className="inventory-color-name">{cs.label}</span>
+                  <span className="inventory-color-sum">{cs.totalCount} 块</span>
+                </div>
+                <div className="inventory-spec-list">
+                  {cs.groups.map((g) => {
+                    const isSelected = selectedKnollingKey === g.key;
+                    const isHovered = hoveredKnollingKey === g.key;
+                    return (
+                      <button
+                        key={g.key}
+                        ref={(el) => {
+                          if (el) inventoryRowRefs.current.set(g.key, el);
+                          else inventoryRowRefs.current.delete(g.key);
+                        }}
+                        type="button"
+                        className={`inventory-spec-row ${
+                          isSelected ? 'is-selected' : isHovered ? 'is-hovered' : ''
+                        }`}
+                        onMouseEnter={() => !isNarrowScreen && setHoveredKnollingKey(g.key)}
+                        onMouseLeave={() => !isNarrowScreen && setHoveredKnollingKey(null)}
+                        onClick={() => {
+                          brickAudio.playSnap(2);
+                          setSelectedKnollingKey((prev) => (prev === g.key ? null : g.key));
+                          if (isNarrowScreen) {
+                            setSheetDragHeightPx(null);
+                            setSheetSnap('collapsed');
+                          }
+                        }}
+                      >
+                        <span className="inventory-spec-label">
+                          {g.shortSide}×{g.longSide}
+                          {g.isTile ? ' 平砖' : ''}
+                        </span>
+                        <span className="inventory-spec-count">×{g.count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        </aside>
+      )}
+
+      {/* 10 步说明书目录 */}
+      {showStepCatalog && progress.mode !== 'intro' && !knollingMode && (
+        <aside className="step-catalog-drawer" aria-label="10 步拼搭目录">
+          <div className="inventory-drawer-header">
+            <span className="inventory-drawer-title">10 步说明书目录</span>
+            <button
+              type="button"
+              className="knolling-clear-btn"
+              onClick={() => setShowStepCatalog(false)}
+            >
+              收起
+            </button>
+          </div>
+          <div className="step-catalog-list">
+            {blueprint.steps.map((step) => {
+              const firstIdx = stepFirstSubStepIndex.get(step.id) ?? 0;
+              const isCompletedStep =
+                isAllCompleted ||
+                (activeStepIdForCatalog !== null && step.id < activeStepIdForCatalog);
+              const isCurrentRealStep = activeStepIdForCatalog === step.id;
+              const isReviewing = reviewStepId === step.id;
+
+              return (
+                <button
+                  key={step.id}
+                  type="button"
+                  className={`step-catalog-item ${isReviewing ? 'is-selected' : ''} ${
+                    isCurrentRealStep ? 'is-current' : ''
+                  }`}
+                  onClick={() => handlePreviewStep(step.id)}
+                  title={`点击回看步骤 ${step.id}（第 ${firstIdx + 1} 节起）`}
+                >
+                  <span className="step-catalog-num">{String(step.id).padStart(2, '0')}</span>
+                  <span className="step-catalog-main">
+                    <span className="step-catalog-title-row">
+                      <span className="step-catalog-name">{step.title}</span>
+                      {step.subAssemblyOffset && (
+                        <span className="step-catalog-tag">子装配</span>
+                      )}
+                    </span>
+                    <span className="step-catalog-sub">{step.brickCount} 块</span>
+                  </span>
+                  <span className="step-catalog-state">
+                    {isReviewing
+                      ? '回看中'
+                      : isCurrentRealStep
+                        ? '当前'
+                        : isCompletedStep
+                          ? '✓'
+                          : ''}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+      )}
+
+      {/* 底部工作台：优先展示只读说明书回看 */}
+      {reviewStepId !== null && reviewStepMeta && (
+        <section className="bottom-dock review-dock" aria-label="说明书回看控制台">
+          <div className="review-slider-wrap">
+            <div className="slider-label-row">
+              <span>
+                说明书回看：步骤 {reviewStepId} / {blueprint.steps.length} · {reviewStepMeta.title}
+              </span>
+              <span>
+                累计 {(stepCumulativeBricks.get(reviewStepId) ?? 0).toLocaleString()} /{' '}
+                {plan.totalBricks.toLocaleString()} 块
+              </span>
+            </div>
+            <div className="review-slider-controls">
+              <button
+                type="button"
+                className="icon-btn review-step-btn"
+                disabled={reviewStepId <= 1}
+                onClick={() =>
+                  reviewStepId > 1 && handlePreviewStep((reviewStepId - 1) as BuildStepId)
+                }
+              >
+                上一步
+              </button>
+              <input
+                type="range"
+                min={1}
+                max={blueprint.steps.length}
+                step={1}
+                value={reviewStepId}
+                onChange={(e) => handlePreviewStep(Number(e.target.value) as BuildStepId)}
+              />
+              <button
+                type="button"
+                className="icon-btn review-step-btn"
+                disabled={reviewStepId >= blueprint.steps.length}
+                onClick={() =>
+                  reviewStepId < blueprint.steps.length &&
+                  handlePreviewStep((reviewStepId + 1) as BuildStepId)
+                }
+              >
+                下一步
+              </button>
+            </div>
+          </div>
+
+          <div className="dock-actions">
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => handleJumpBuildToStep(reviewStepId)}
+            >
+              从第 {reviewStepId} 步开始拼
+            </button>
+            <button
+              type="button"
+              className="primary-cta knolling-restore-btn"
+              onClick={handleExitReview}
+            >
+              {progress.mode === 'showcase' ? '返回赏玩' : '返回当前进度'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* 未拆封礼盒态：2027 新年祝福贺卡 */}
+      {progress.mode === 'intro' && giftStage !== 'opened' && (
+        <div
+          className={`greeting-stage ${giftStage === 'flying' ? 'is-flying' : ''}`}
+          role="dialog"
+          aria-label="2027 新年礼物贺卡"
+        >
+          <div
+            ref={greetingCardRef}
+            className={`greeting-card ${giftStage === 'flying' ? 'is-flying' : ''}`}
+            style={greetingFlyStyle}
+          >
+            <div className="greeting-card-top">
+              <span className="greeting-set-code">SET #{GIFT_CARD_CONFIG.setCode}</span>
+              <span className="greeting-pcs">
+                {plan.totalBricks.toLocaleString()} PCS · {GIFT_CARD_CONFIG.editionBadge}
+              </span>
+            </div>
+
+            <div className="greeting-dots" aria-hidden="true">
+              {['#0E5FE0', '#38B6FF', '#F4C144', '#EA580C', '#58B922'].map((hex) => (
+                <span key={hex} className="greeting-dot" style={{ backgroundColor: hex }} />
+              ))}
+            </div>
+
+            <h2 className="greeting-headline">{GIFT_CARD_CONFIG.greeting}</h2>
+            <p className="greeting-desc">
+              {GIFT_CARD_CONFIG.blessingLines.map((line, idx) => (
+                <span key={idx} className="greeting-desc-line">
+                  {line}
+                </span>
+              ))}
+            </p>
+
+            <button
+              type="button"
+              className="primary-cta greeting-open-btn"
+              disabled={giftStage !== 'sealed'}
+              onClick={handleUnboxGift}
+            >
+              拆开礼物
+            </button>
+          </div>
+        </div>
+      )}
+
+      {reviewStepId === null && progress.mode === 'intro' && giftStage === 'opened' && (
+        <section className="bottom-dock intro-dock intro-dock-reveal" aria-label="开场礼盒引导">
+          <div className="intro-copy">
+            <span className="intro-headline">
+              {introFinished
+                ? `${plan.totalBricks.toLocaleString()} 块积木 · 10 步立体还原卜卜雪人`
+                : '正在开盒演示拼装过程…'}
+            </span>
+          </div>
+          <div className="intro-actions">
+            <button
+              type="button"
+              className="primary-cta"
+              disabled={isTransitioning}
+              onClick={handleStartFreshBuild}
+            >
+              {isTransitioning ? '正在拆盒…' : '拆盒拼搭'}
+            </button>
+            {introFinished && (
+              <button type="button" className="icon-btn" onClick={handleReplayIntro}>
+                重播演示
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+
+      {reviewStepId === null && progress.mode === 'building' && currentSubStep && (
+        <section className="bottom-dock build-dock" aria-label="当前小节零件托盘">
+          <div className="tray-header">
+            <span className="tray-hint">
+              {isCurrentSubAssembly
+                ? '独立子装配：先在悬浮位拼好模块，完工自动合体扣紧（空格键可连拼）'
+                : '点击画布虚影，或点按 / 长按下方零件连发拼装（空格键可连拼）'}
+            </span>
+            <div className="tray-header-actions">
+              <span className="tray-remain">本节剩余 {currentSubRemaining} 块</span>
+              <button
+                type="button"
+                className="icon-btn is-primary-soft"
+                onClick={handleCompleteCurrentSubStep}
+              >
+                拼完本节
+              </button>
+            </div>
+          </div>
+
+          <div className="tray-list" role="list">
+            {currentSubStep.trayGroups.map((group) => {
+              const remaining = group.brickIds.filter((id) => !currentPlacedSet.has(id)).length;
+              const isDone = remaining === 0;
+              return (
+                <button
+                  key={group.key}
+                  type="button"
+                  role="listitem"
+                  disabled={isDone}
+                  className={`part-card ${isDone ? 'is-done' : ''}`}
+                  onPointerDown={() => !isDone && handleTrayPointerDown(group)}
+                  onPointerUp={stopAutoTimers}
+                  onPointerLeave={() => {
+                    stopAutoTimers();
+                    stageRef.current?.setHighlightedTrayColor(null);
+                  }}
+                  onPointerCancel={stopAutoTimers}
+                  onPointerEnter={() =>
+                    !isDone && stageRef.current?.setHighlightedTrayColor(group.color)
+                  }
+                >
+                  <BrickSwatch
+                    color={group.color}
+                    w={group.w}
+                    d={group.d}
+                    isTile={group.isTile}
+                  />
+                  <span className="part-meta">
+                    <span className="part-size">
+                      {group.w}×{group.d}
+                      {group.isTile ? ' 平' : ''}
+                    </span>
+                    <span className="part-color-name">{BRICK_PALETTE[group.color].label}</span>
+                  </span>
+                  <span className="part-count">{isDone ? '✓' : `×${remaining}`}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {reviewStepId === null &&
+        progress.mode === 'showcase' &&
+        !knollingMode &&
+        physicsMode === 'idle' && (
+          <section className="bottom-dock showcase-dock" aria-label="完工赏玩控制台">
+            <label className="slider-field showcase-slider">
+              <div className="slider-label-row">
+                <span>爆炸拆解视图</span>
+                <span>{Math.round(explodeFactor * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={explodeFactor}
+                onChange={(e) => setExplodeFactor(Number(e.target.value))}
+              />
+            </label>
+
+            <div className="dock-actions">
+              <button
+                type="button"
+                className={`icon-btn ${suitOff ? 'is-active' : ''}`}
+                onClick={handleToggleSuit}
+              >
+                {suitOff ? '穿上雪人装' : '脱下雪人装'}
+              </button>
+              {!suitOff && (
+                <button
+                  type="button"
+                  className={`icon-btn ${hideHat ? 'is-active' : ''}`}
+                  onClick={handleToggleHat}
+                >
+                  {hideHat ? '戴上小橘帽' : '摘下小橘帽'}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`icon-btn ${cutawayShell ? 'is-active' : ''}`}
+                onClick={() => setCutawayShell((prev) => !prev)}
+              >
+                {cutawayShell ? '恢复外壳' : '剖视蓝海星心'}
+              </button>
+              <button type="button" className="icon-btn" onClick={handleToggleKnolling}>
+                零件盘点
+              </button>
+              <button type="button" className="icon-btn" onClick={handleTriggerPhysicsCollapse}>
+                推倒拆玩
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => void openCommemorativeCard()}
+              >
+                纪念卡
+              </button>
+              <button
+                type="button"
+                className="icon-btn is-primary-soft"
+                disabled={isTransitioning}
+                onClick={handleStartFreshBuild}
+              >
+                重新拼搭
+              </button>
+            </div>
+          </section>
+        )}
+
+      {reviewStepId === null && progress.mode === 'showcase' && physicsMode !== 'idle' && (
+        <section className="bottom-dock physics-dock" aria-label="自由拆玩物理推倒控制台">
+          <span className="knolling-dock-hint">
+            {physicsMode === 'rewinding'
+              ? '正在时光倒流，将全部散落积木吸回原位…'
+              : '点击画面任意散落积木可拨动推开 · 也可随时一键时光倒流复原'}
+          </span>
+          <div className="dock-actions">
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={physicsMode === 'rewinding'}
+              onClick={() => stageRef.current?.pokePhysicsPile()}
+            >
+              再推一把
+            </button>
+            <button
+              type="button"
+              className="primary-cta knolling-restore-btn"
+              disabled={physicsMode === 'rewinding'}
+              onClick={handleTriggerPhysicsRewind}
+            >
+              {physicsMode === 'rewinding' ? '时光倒流中…' : '时光倒流复原'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {reviewStepId === null && progress.mode === 'showcase' && knollingMode && (
+        <section className="bottom-dock knolling-dock" aria-label="零件盘点控制台">
+          <span className="knolling-dock-hint">
+            已将 {knollingLayout.totalBricks.toLocaleString()} 块积木分类堆叠 · 点击任意 3D 积木堆或清单条目即可高亮定位
+          </span>
+          <div className="dock-actions">
+            <button type="button" className="icon-btn" onClick={handleExportSnapshot}>
+              保存盘点图
+            </button>
+            <button
+              type="button"
+              className="primary-cta knolling-restore-btn"
+              onClick={handleToggleKnolling}
+            >
+              还原雪人
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* 纪念卡与透明背景导出浮层 */}
+      {showVictoryCard && (
+        <div
+          className="victory-card-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="保存纪念卡"
+          onClick={() => setShowVictoryCard(false)}
+        >
+          <div className="victory-card-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="victory-card-head">
+              <div className="export-mode-tabs" role="tablist" aria-label="图片样式选择">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={exportMode === 'card'}
+                  className={`export-mode-tab ${exportMode === 'card' ? 'is-active' : ''}`}
+                  onClick={() => setExportMode('card')}
+                >
+                  纪念卡
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={exportMode === 'transparent'}
+                  className={`export-mode-tab ${exportMode === 'transparent' ? 'is-active' : ''}`}
+                  onClick={() => setExportMode('transparent')}
+                >
+                  透明背景
+                </button>
+              </div>
+              <button
+                type="button"
+                className="knolling-clear-btn"
+                onClick={() => setShowVictoryCard(false)}
+              >
+                关闭
+              </button>
+            </div>
+
+            <div
+              className={`victory-card-preview ${
+                exportMode === 'transparent' ? 'is-transparent-bg' : ''
+              }`}
+            >
+              {isRenderingCard || !activeExportUrl ? (
+                <div className="victory-card-loading">正在生成高清预览…</div>
+              ) : (
+                <img
+                  src={activeExportUrl}
+                  alt={
+                    exportMode === 'card'
+                      ? `${GIFT_CARD_CONFIG.title} 纪念卡`
+                      : `${GIFT_CARD_CONFIG.title} 透明背景图`
+                  }
+                />
+              )}
+            </div>
+
+            <div className="victory-card-footer">
+              <span className="victory-card-tip">
+                可随时旋转角度、脱下雪人装、摘下小橘帽或剖视蓝海星心后再来重拍
+              </span>
+              <div className="victory-card-actions">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setShowVictoryCard(false)}
+                >
+                  继续赏玩
+                </button>
+                <button
+                  type="button"
+                  className="primary-cta knolling-restore-btn"
+                  disabled={isRenderingCard || !activeExportUrl}
+                  onClick={handleDownloadVictoryCard}
+                >
+                  {exportMode === 'card' ? '保存纪念卡' : '保存透明图'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
+
+export default App;
